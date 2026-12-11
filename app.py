@@ -9,6 +9,18 @@ import io
 from datetime import date
 import math
 
+from roth_tax import (
+    BRACKET_COL_MAX,
+    BRACKET_COL_MIN,
+    BRACKET_COL_RATE,
+    DEFAULT_TAX_YEAR,
+    FILING_STATUSES,
+    calculate_roth_conversion_taxes,
+    compute_baseline_income,
+    get_default_brackets_df,
+    get_default_standard_deduction,
+)
+
 _COLUMN_MAP = {
     "symbol": "ticker", "ticker": "ticker", "ticker symbol": "ticker",
     "shares": "shares", "quantity": "shares", "qty": "shares", "qty #": "shares", "units": "shares",
@@ -51,15 +63,31 @@ def fetch_current_price(ticker):
 
 def parse_brokerage_csv(uploaded_file):
     try:
-        # Check if it's an Excel file
-        if uploaded_file.name.endswith('.xlsx'):
-            df = pd.read_excel(uploaded_file)
+        keywords = {
+            'symbol', 'ticker', 'ticker symbol', 'shares', 'quantity', 'qty', 'units',
+            'description', 'fund name', 'investment name', 'account', 'institution', 'brokerage',
+        }
+        # Check if it's an Excel file (case-insensitive)
+        if uploaded_file.name.lower().endswith('.xlsx'):
+            raw_df = pd.read_excel(uploaded_file, header=None)
+            header_idx = -1
+            for i, row in raw_df.iterrows():
+                row_vals = {str(v).strip().strip('"').lower() for v in row.dropna().tolist()}
+                if len(row_vals.intersection(keywords)) >= 2:
+                    header_idx = i
+                    break
+
+            if header_idx == -1:
+                return None, None, "Could not find recognizable column headers."
+
+            df = raw_df.iloc[header_idx + 1:].copy()
+            df.columns = [str(c) for c in raw_df.iloc[header_idx].tolist()]
+            df = df.reset_index(drop=True)
         else:
             raw_text = uploaded_file.getvalue().decode("utf-8-sig")
             lines = raw_text.splitlines()
             
             header_idx = -1
-            keywords = {'symbol', 'ticker', 'ticker symbol', 'shares', 'quantity', 'qty', 'units', 'description', 'fund name', 'investment name', 'account', 'institution', 'brokerage'}
             for i, line in enumerate(lines):
                 row_vals = set([v.strip().strip('"').lower() for v in line.split(',')])
                 if len(row_vals.intersection(keywords)) >= 2:
@@ -84,19 +112,30 @@ def parse_brokerage_csv(uploaded_file):
             
         
         new_cols = []
+        seen_counts = {}
         for col in df.columns:
             clean_col = str(col).strip().lower()
             for char in ['$', '%', '#']:
                 clean_col = clean_col.replace(char, '').strip()
-            new_cols.append(_COLUMN_MAP.get(clean_col, clean_col))
+            mapped = _COLUMN_MAP.get(clean_col, clean_col)
+            count = seen_counts.get(mapped, 0)
+            seen_counts[mapped] = count + 1
+            new_cols.append(mapped if count == 0 else f"{mapped}_{count}")
         df.columns = new_cols
         
         if "ticker" not in df.columns or "shares" not in df.columns:
             return None, None, f"Missing required columns. Found: {', '.join(df.columns)}"
             
         for col in df.columns:
-            if df[col].dtype == object:
-                df[col] = df[col].astype(str).str.replace('$', '', regex=False).str.replace(',', '', regex=False).str.replace('%', '', regex=False).str.strip()
+            if pd.api.types.is_string_dtype(df[col]) or pd.api.types.is_object_dtype(df[col]):
+                df[col] = (
+                    df[col]
+                    .astype("string")
+                    .str.replace('$', '', regex=False)
+                    .str.replace(',', '', regex=False)
+                    .str.replace('%', '', regex=False)
+                    .str.strip()
+                )
                 
         df['shares'] = pd.to_numeric(df['shares'], errors='coerce')
         
@@ -214,7 +253,8 @@ active_tool = st.sidebar.radio("Active Tool", [
     "💼 Total Portfolio Calculator",
     "🧾 Tax-Loss Harvesting Simulator",
     "📈 Portfolio Optimizer",
-    "🏠 Home Equity Calculator"
+    "🏠 Home Equity Calculator",
+    "🔄 Roth IRA Conversion Tax Calculator"
 ])
 st.sidebar.markdown("---")
 
@@ -257,6 +297,9 @@ if active_tool == "💼 Total Portfolio Calculator":
                 df['source_file'] = file.name
                 if 'institution' not in df.columns:
                     df['institution'] = source
+                else:
+                    inst_series = df['institution'].astype("string").str.strip()
+                    df['institution'] = inst_series.mask(inst_series.isna() | (inst_series == ""), source)
                 all_holdings.append(df)
                 st.sidebar.success(f"{file.name} — Loaded {len(df)} holdings (detected: {source})")
         
@@ -280,6 +323,20 @@ if active_tool == "💼 Total Portfolio Calculator":
         with st.spinner("Fetching live prices..."):
             failed_tickers = []
             for ticker in unique_tickers:
+                is_home_equity_row = (
+                    ticker == "HOME_EQUITY"
+                    or (
+                        ticker == "HOME"
+                        and "institution" in df.columns
+                        and df.loc[df["ticker"] == ticker, "institution"]
+                        .astype(str)
+                        .str.startswith("Home Equity")
+                        .all()
+                    )
+                )
+                if is_home_equity_row:
+                    prices[ticker] = 1.0
+                    continue
                 price = fetch_current_price(ticker)
                 if price is None:
                     failed_tickers.append(ticker)
@@ -325,7 +382,7 @@ if active_tool == "💼 Total Portfolio Calculator" and 'run_pc' in locals() and
     m1, m2, m3 = st.columns(3)
     m1.metric("💰 Total Portfolio Value", f"${total_portfolio_value:,.2f}")
     m2.metric("📊 Total Unique Holdings", f"{len(df['ticker'].unique())}")
-    m3.metric("🏦 Institutions", f"{len(df['source_file'].unique())}")
+    m3.metric("🏦 Institutions", f"{df['institution'].nunique()}")
     
     # Display Holdings Table
     st.subheader("Holdings Detail")
@@ -455,8 +512,10 @@ if active_tool == "🧾 Tax-Loss Harvesting Simulator":
                     invalid_rows = []
                     for index, row in df.iterrows():
                         ticker = str(row['ticker']).strip().upper()
-                        purchase_price = pd.to_numeric(row['purchase_price'], errors='coerce')
-                        shares = pd.to_numeric(row['shares'], errors='coerce')
+                        raw_price = "" if pd.isna(row['purchase_price']) else str(row['purchase_price']).replace('$', '').replace(',', '').strip()
+                        raw_shares = "" if pd.isna(row['shares']) else str(row['shares']).replace(',', '').strip()
+                        purchase_price = pd.to_numeric(raw_price, errors='coerce')
+                        shares = pd.to_numeric(raw_shares, errors='coerce')
                         holding_period = str(row['holding_period']).strip().lower()
                         
                         if not ticker or ticker == 'NAN' or pd.isna(purchase_price) or purchase_price <= 0 or pd.isna(shares) or shares <= 0 or holding_period not in ['short', 'long']:
@@ -516,8 +575,15 @@ if active_tool == "🧾 Tax-Loss Harvesting Simulator":
     default_state_idx = state_list.index("Texas")
     selected_state = st.sidebar.selectbox("State", state_list, index=default_state_idx, key="tlh_state")
     
-    default_state_rate = state_rates.get(selected_state, 0.0)
-    state_rate = st.sidebar.number_input("State Capital Gains Rate (%)", value=float(default_state_rate), key="tlh_state_rate")
+    default_state_rate = float(state_rates.get(selected_state, 0.0))
+    if "tlh_prev_state" not in st.session_state:
+        st.session_state["tlh_prev_state"] = selected_state
+    if "tlh_state_rate" not in st.session_state:
+        st.session_state["tlh_state_rate"] = default_state_rate
+    if selected_state != st.session_state["tlh_prev_state"]:
+        st.session_state["tlh_state_rate"] = default_state_rate
+        st.session_state["tlh_prev_state"] = selected_state
+    state_rate = st.sidebar.number_input("State Capital Gains Rate (%)", min_value=0.0, max_value=100.0, key="tlh_state_rate")
     
     niit_enabled = st.sidebar.checkbox("Include NIIT (3.8%)", value=False, key="tlh_niit", help="Net Investment Income Tax applies to high earners (>$200k single / >$250k married).")
     niit_rate = 3.8 if niit_enabled else 0.0
@@ -611,7 +677,7 @@ if active_tool == "🧾 Tax-Loss Harvesting Simulator" and 'run_tlh' in locals()
         net_cash = total_sale_proceeds - scenario_b["total_tax"]
 
         m1.metric("💰 Total Tax Savings", f"${total_savings:,.2f}")
-        m2.metric("📉 Effective Tax Rate", f"{eff_rate_a:.1f}%", f"{eff_rate_b - eff_rate_a:.1f}% vs Gains Only", delta_color="inverse")
+        m2.metric("📉 Effective Tax Rate", f"{eff_rate_b:.1f}%", f"{eff_rate_b - eff_rate_a:+.1f}% vs Gains Only", delta_color="inverse")
         m3.metric("📊 Net Cash After Tax", f"${net_cash:,.2f}")
 
         if scenario_b["carryforward"] > 0:
@@ -650,14 +716,15 @@ if active_tool == "🧾 Tax-Loss Harvesting Simulator" and 'run_tlh' in locals()
 
         st.pyplot(fig)
 
-with st.expander("⚠️ Important Disclaimer"):
-    st.write("""
-    This tool is for educational and illustrative purposes only and does not constitute tax, legal, or investment advice. 
-    Consult a qualified tax professional before making any investment decisions. 
-    This calculator uses simplified assumptions and does not account for wash-sale rules (IRS 30-day rule), 
-    alternative minimum tax (AMT), complex multi-lot cost basis calculations, qualified dividends, 
-    or capital loss carryforward rules beyond the current tax year.
-    """)
+if active_tool == "🧾 Tax-Loss Harvesting Simulator":
+    with st.expander("⚠️ Important Disclaimer"):
+        st.write("""
+        This tool is for educational and illustrative purposes only and does not constitute tax, legal, or investment advice. 
+        Consult a qualified tax professional before making any investment decisions. 
+        This calculator uses simplified assumptions and does not account for wash-sale rules (IRS 30-day rule), 
+        alternative minimum tax (AMT), complex multi-lot cost basis calculations, qualified dividends, 
+        or capital loss carryforward rules beyond the current tax year.
+        """)
 
 # --- TOOL 3: PORTFOLIO OPTIMIZER ---
 if active_tool == "📈 Portfolio Optimizer":
@@ -699,12 +766,32 @@ if active_tool == "📈 Portfolio Optimizer":
         st.button("Today", on_click=set_today)
     
     if po_csv is not None:
-        csv_df = pd.read_csv(po_csv)
-        csv_df.columns = [c.strip().lower() for c in csv_df.columns]
-        tickers = [t.strip().upper() for t in csv_df['ticker'].dropna().tolist()]
-        csv_weights = dict(zip(tickers, pd.to_numeric(csv_df['weight'], errors='coerce').tolist()))
+        tickers = []
+        csv_weights = None
+        try:
+            csv_df = pd.read_csv(po_csv)
+            csv_df.columns = [str(c).strip().lower() for c in csv_df.columns]
+            if "ticker" not in csv_df.columns:
+                st.sidebar.error("Uploaded CSV is missing the required 'ticker' column.")
+            else:
+                csv_df = csv_df.copy()
+                csv_df["ticker"] = csv_df["ticker"].astype("string").str.strip().str.upper()
+                csv_df = csv_df[csv_df["ticker"].notna() & (csv_df["ticker"] != "") & (csv_df["ticker"] != "NAN")]
+                if "weight" in csv_df.columns:
+                    csv_df["weight_num"] = pd.to_numeric(csv_df["weight"], errors="coerce")
+                    csv_weights = {}
+                    for _, row in csv_df.iterrows():
+                        t = str(row["ticker"])
+                        w = row["weight_num"]
+                        if pd.notna(w):
+                            csv_weights[t] = (csv_weights.get(t) or 0.0) + float(w)
+                        elif t not in csv_weights:
+                            csv_weights[t] = None
+                tickers = list(dict.fromkeys(csv_df["ticker"].tolist()))
+        except Exception as e:
+            st.sidebar.error(f"Error reading Optimizer CSV: {e}")
     else:
-        tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+        tickers = list(dict.fromkeys(t.strip().upper() for t in tickers_input.split(",") if t.strip()))
         csv_weights = None
     
     st.sidebar.header("2. Your Current Allocation (%)")
@@ -712,9 +799,13 @@ if active_tool == "📈 Portfolio Optimizer":
     
     if tickers:
         default_weight = float(100.0 / len(tickers))
+        clamped_weights = False
         for ticker in tickers:
             raw_val = csv_weights.get(ticker, default_weight) if csv_weights else default_weight
             default_val = float(raw_val) if raw_val is not None and not math.isnan(float(raw_val)) else default_weight
+            if default_val < 0.0 or default_val > 100.0:
+                default_val = min(100.0, max(0.0, default_val))
+                clamped_weights = True
             current_weights[ticker] = st.sidebar.number_input(
                 f"{ticker} Weight (%)", 
                 min_value=0.0, 
@@ -723,6 +814,8 @@ if active_tool == "📈 Portfolio Optimizer":
                 step=0.1,
                 format="%.2f"
             )
+        if clamped_weights:
+            st.sidebar.warning("⚠️ Some CSV weights were outside 0–100% and were clamped.")
     
     total_weight = sum(current_weights.values())
     st.sidebar.write(f"**Total Specified:** {total_weight:.2f}%")
@@ -768,10 +861,26 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
     with st.spinner("Processing local financial data..."):
         data = load_data(tickers, start_date, end_date)
         
+        if isinstance(data, pd.Series):
+            data = data.to_frame(name=tickers[0])
+
         if data.empty:
             st.error("No historical data found. Please check ticker spellings or network configuration.")
             st.stop()
-            
+
+        valid_cols = [c for c in data.columns if data[c].dropna().shape[0] >= 2]
+        dropped_tickers = [c for c in data.columns if c not in valid_cols]
+        if dropped_tickers:
+            st.warning(
+                f"⚠️ No usable historical price data for: {', '.join(map(str, dropped_tickers))}. "
+                "Excluded from analysis."
+            )
+        data = data[valid_cols].dropna(how="all")
+
+        if data.empty or len(data.columns) == 0:
+            st.error("No usable historical price data remained after filtering invalid tickers.")
+            st.stop()
+
         actual_tickers = data.columns.tolist()
         
         try:
@@ -788,7 +897,9 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
             risk_free_rate = 0.0455  # Updated to ~4.55% (10-Year Treasury proxy)
             current_return = np.dot(user_w_vector, mu)
             current_volatility = np.sqrt(np.dot(user_w_vector.T, np.dot(S, user_w_vector)))
-            current_sharpe = (current_return - risk_free_rate) / current_volatility
+            current_sharpe = (
+                (current_return - risk_free_rate) / current_volatility if current_volatility > 0 else 0.0
+            )
 
             # Apply the weight bounds to the Max Sharpe Optimizer
             ef_max = EfficientFrontier(mu, S, weight_bounds=(min_weight_bound, 1.0))
@@ -804,11 +915,14 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
 
             # --- NEW: Apply the weight bounds to the Target Risk Optimizer ---
             ef_target = EfficientFrontier(mu, S, weight_bounds=(min_weight_bound, 1.0))
+            target_solved = False
+            target_weights = {}
             try:
                 # Maximize return for a target volatility
                 ef_target.efficient_risk(target_volatility=target_vol_bound)
                 target_weights = ef_target.clean_weights()
                 target_ret, target_vol_actual, target_sharpe = ef_target.portfolio_performance(risk_free_rate=risk_free_rate)
+                target_solved = True
             except ValueError:
                 # Catches error if user sets a target volatility lower than the mathematical minimum possible
                 target_ret, target_vol_actual, target_sharpe = 0, 0, 0
@@ -820,7 +934,7 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
                 st.metric("📋 Your Portfolio Sharpe", f"{current_sharpe:.2f}")
                 st.caption(f"Return: {current_return:.2%} | Volatility: {current_volatility:.2%}")
             with m2:
-                st.metric("🏆 Max Sharpe Benchmark", f"{max_s_sharpe:.2f}", f"+{max_s_sharpe - current_sharpe:.2f} vs Yours")
+                st.metric("🏆 Max Sharpe Benchmark", f"{max_s_sharpe:.2f}", f"{max_s_sharpe - current_sharpe:+.2f} vs Yours")
                 st.caption(f"Return: {max_s_ret:.2%} | Volatility: {max_s_vol:.2%}")
             with m3:
                 st.metric("🛡️ Min Volatility Benchmark", f"{min_v_vol:.2%}", f"{current_volatility - min_v_vol:+.2%} Risk Diff", delta_color="inverse")
@@ -839,7 +953,7 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
             ax.scatter(current_volatility, current_return, marker="X", s=300, c="red", label="YOUR PORTFOLIO", zorder=6)
             
             # --- NEW: Plot the Target Risk point if it exists ---
-            if target_ret > 0:
+            if target_solved:
                 ax.scatter(target_vol_actual, target_ret, marker="P", s=200, c="blue", label=f"Max Return for ≤{target_vol_pct}% Risk", zorder=5)
             
             ax.set_title(f"Your Allocation vs Optimal Frontiers (Min Allocation: {min_weight_pct}%)")
@@ -858,7 +972,7 @@ if active_tool == "📈 Portfolio Optimizer" and 'run_analysis' in locals() and 
                 "Your Normalized Allocation": [f"{user_w_vector[i]:.2%}" for i, t in enumerate(actual_tickers)],
                 "Max Sharpe Target": [f"{max_s_weights[t]:.2%}" for t in actual_tickers],
                 "Min Volatility Target": [f"{min_v_weights[t]:.2%}" for t in actual_tickers],
-                f"Max Return at {target_vol_pct}% Risk": [f"{target_weights[t]:.2%}" if target_ret > 0 else "N/A" for t in actual_tickers]
+                f"Max Return at {target_vol_pct}% Risk": [f"{target_weights[t]:.2%}" if target_solved else "N/A" for t in actual_tickers]
             }
             
             df_compare = pd.DataFrame(comparison_data, index=actual_tickers)
@@ -917,7 +1031,7 @@ if active_tool == "🏠 Home Equity Calculator":
     redfin = st.session_state["he_redfin_equity"]
     
     # Computations
-    principal_paid = tc - cpb
+    principal_paid = (tc - dp) - cpb
     total_equity_paid = dp + principal_paid
     redfin_equity = redfin - cpb
     
@@ -937,7 +1051,7 @@ if active_tool == "🏠 Home Equity Calculator":
             "Down Payment",
             "Current Principal Balance",
             "Redfin Value (Theoretical)",
-            "Principal Paid (Total Cost - Current Principal Balance)",
+            "Principal Paid (Total Cost - Down Payment - Current Principal Balance)",
             "Total Equity (Paid) (Down Payment + Principal Paid)",
             "Redfin Equity (Redfin Value - Current Principal Balance)",
             "Appreciation (Redfin Value - Total Cost)",
@@ -968,8 +1082,10 @@ if active_tool == "🏠 Home Equity Calculator":
     csv_buffer.write(f'Current Principal Balance,"${cpb:,.2f}"\n')
     csv_buffer.write(f'Theoretical Home Equity Redfin,"${redfin:,.2f}"\n')
     csv_buffer.write("\n")
+    if redfin_equity <= 0:
+        st.warning("Home equity must be positive (> $0) to be imported into the Total Portfolio Calculator.")
     export_df = pd.DataFrame([{
-        "ticker": "HOME",
+        "ticker": "HOME_EQUITY",
         "shares": redfin_equity,
         "institution": "Home Equity (Redfin)"
     }])
@@ -982,3 +1098,395 @@ if active_tool == "🏠 Home Equity Calculator":
         file_name=f"house_equity_{date.today().isoformat()}.csv",
         mime="text/csv"
     )
+
+
+# --- TOOL 5: ROTH IRA CONVERSION TAX CALCULATOR ---
+def _reset_roth_brackets(status: str) -> None:
+    default_df = get_default_brackets_df(status)
+    st.session_state["roth_brackets_base"][status] = default_df
+    st.session_state["roth_brackets_latest"][status] = default_df.copy()
+    st.session_state["roth_brackets_version"][status] += 1
+
+
+if active_tool == "🔄 Roth IRA Conversion Tax Calculator":
+    st.header("🔄 Roth IRA Conversion Tax Calculator")
+    st.write(
+        "Estimate federal IRS ordinary income taxes owed on a Traditional IRA to Roth IRA "
+        "conversion using customizable progressive tax brackets."
+    )
+
+    with st.expander("📄 Where to Find These Numbers on Last Year's Form 1040"):
+        st.markdown(
+            """
+| Calculator Field | Form 1040 Field Name | What to Enter |
+|---|---|---|
+| **Filing Status** | **Filing Status** *(top of Form 1040)* | Select Single or Married Filing Jointly. |
+| **Prior-Year AGI** | **Adjusted Gross Income** | Your total income minus above-the-line adjustments, *before* standard/itemized deductions. |
+| **Expected Income Adjustment** | **Taxable IRA Distributions** / **Capital Gain or Loss** | Adjust for raises or retirement, and subtract any one-time prior-year Roth conversion or capital gain. |
+| **Standard / Itemized Deductions** | **Standard Deduction or Itemized Deductions** / **Total Deductions** | Use the pre-filled Standard Deduction (or enter your Schedule A / Total Deductions amount). |
+| **Baseline Taxable Income** *(cross-check)* | **Taxable Income** | If Adjustment = `$0`, your computed Baseline Taxable Income should match **Taxable Income** on your return. |
+| **Expected Federal Tax Withholdings** | **Total Federal Income Tax Withheld** *(W-2 / 1099)* | Use last year's total federal income tax withheld as a baseline if withholdings haven't changed. |
+| **Quarterly Estimated Payments Made** | **Estimated Tax Payments** *(Form 1040-ES)* | Enter estimated payments already paid for *this* tax year (plus any prior-year refund applied). |
+            """
+        )
+
+    st.sidebar.header("1. Filing Status")
+    filing_status = st.sidebar.selectbox(
+        "Filing Status",
+        list(FILING_STATUSES),
+        key="roth_filing_status",
+    )
+
+    if "roth_brackets_version" not in st.session_state:
+        st.session_state["roth_brackets_version"] = {status: 0 for status in FILING_STATUSES}
+    if "roth_brackets_base" not in st.session_state:
+        st.session_state["roth_brackets_base"] = {
+            status: get_default_brackets_df(status) for status in FILING_STATUSES
+        }
+    if "roth_brackets_latest" not in st.session_state:
+        st.session_state["roth_brackets_latest"] = {
+            status: get_default_brackets_df(status) for status in FILING_STATUSES
+        }
+    if "roth_prev_filing_status" not in st.session_state:
+        st.session_state["roth_prev_filing_status"] = filing_status
+    if "roth_saved_std_deduction" not in st.session_state:
+        st.session_state["roth_saved_std_deduction"] = {
+            status: get_default_standard_deduction(status) for status in FILING_STATUSES
+        }
+    if "roth_saved_itemized_deduction" not in st.session_state:
+        st.session_state["roth_saved_itemized_deduction"] = 0.0
+
+    if filing_status != st.session_state["roth_prev_filing_status"]:
+        st.session_state["roth_prev_filing_status"] = filing_status
+        st.session_state["roth_std_deduction"] = st.session_state["roth_saved_std_deduction"][filing_status]
+
+    st.sidebar.header("2. Prior-Year Baseline & Income")
+    prior_agi = st.sidebar.number_input(
+        "Prior-Year Adjusted Gross Income (AGI) ($)",
+        min_value=0.0,
+        value=100000.0,
+        step=1000.0,
+        format="%.2f",
+        key="roth_prior_agi",
+        help="Enter the \"Adjusted Gross Income\" value from last year's Form 1040 (before deductions). Back out any one-time prior-year Roth conversion in the adjustment field below.",
+    )
+    income_adjustment = st.sidebar.number_input(
+        "Expected Income Adjustment (+/- $)",
+        value=0.0,
+        step=1000.0,
+        format="%.2f",
+        key="roth_income_adj",
+        help="Enter a positive or negative adjustment for expected income changes this year (e.g., raise, bonus, retirement, or subtracting a one-time prior-year Roth conversion or capital gain).",
+    )
+    deduction_type = st.sidebar.radio(
+        "Deduction Type",
+        ["Standard Deduction", "Itemized Deductions"],
+        key="roth_deduction_type",
+    )
+    if deduction_type == "Standard Deduction":
+        if "roth_std_deduction" not in st.session_state:
+            st.session_state["roth_std_deduction"] = st.session_state["roth_saved_std_deduction"][filing_status]
+        deduction = st.sidebar.number_input(
+            f"Standard Deduction ({DEFAULT_TAX_YEAR} Default)",
+            min_value=0.0,
+            step=100.0,
+            format="%.2f",
+            key="roth_std_deduction",
+            help=f"Pre-filled with the {DEFAULT_TAX_YEAR} IRS standard deduction for your filing status (Form 1040 \"Standard Deduction or Itemized Deductions\" / \"Total Deductions\"). Editable for future tax years or senior (65+) additions.",
+        )
+        st.session_state["roth_saved_std_deduction"][filing_status] = deduction
+    else:
+        if "roth_itemized_deduction" not in st.session_state:
+            st.session_state["roth_itemized_deduction"] = st.session_state["roth_saved_itemized_deduction"]
+        deduction = st.sidebar.number_input(
+            "Itemized Deductions — Schedule A / Total Deductions ($)",
+            min_value=0.0,
+            step=500.0,
+            format="%.2f",
+            key="roth_itemized_deduction",
+            help="Enter your Schedule A itemized deduction total (or \"Total Deductions\") from Form 1040.",
+        )
+        st.session_state["roth_saved_itemized_deduction"] = deduction
+
+    baseline_preview = compute_baseline_income(prior_agi, income_adjustment, deduction)
+    st.sidebar.info(
+        f"**Baseline Taxable Income:** ${baseline_preview['baseline_taxable_income']:,.2f}\n\n"
+        "*(Cross-check with prior-year Form 1040 \"Taxable Income\")*"
+    )
+
+    st.sidebar.header("3. Roth Conversion & Payments")
+    conversion_amount = st.sidebar.number_input(
+        "Planned Roth Conversion ($)",
+        min_value=0.0,
+        value=25000.0,
+        step=1000.0,
+        format="%.2f",
+        key="roth_conversion_amount",
+    )
+    withholdings = st.sidebar.number_input(
+        "Expected Federal Tax Withholdings ($)",
+        min_value=0.0,
+        value=0.0,
+        step=500.0,
+        format="%.2f",
+        key="roth_withholdings",
+        help="Total expected federal income tax withheld this year (W-2, 1099-R, etc.). You can use \"Total Federal Income Tax Withheld\" from last year's Form 1040 as a baseline if unchanged.",
+    )
+    estimated_payments = st.sidebar.number_input(
+        "Quarterly Estimated Tax Payments Made ($)",
+        min_value=0.0,
+        value=0.0,
+        step=500.0,
+        format="%.2f",
+        key="roth_est_payments",
+        help="Current-year Form 1040-ES \"Estimated Tax Payments\" already paid (plus any prior-year refund applied to this year's taxes).",
+    )
+
+    # Declare main containers in visual order, then populate brackets first so edits apply immediately
+    results_container = st.container()
+    breakdown_container = st.container()
+    brackets_container = st.container()
+
+    with brackets_container:
+        st.divider()
+        header_col, btn_col = st.columns([4, 1])
+        with header_col:
+            st.subheader("⚙️ Federal Income Tax Brackets (Editable)")
+            st.caption(
+                f"Pre-populated with {DEFAULT_TAX_YEAR} IRS Rev. Proc. 2025-32 ordinary income brackets for "
+                f"{filing_status}. Edit rates or thresholds for future tax years; leave Max Income ($) blank "
+                "for the highest bracket."
+            )
+        with btn_col:
+            st.write("")
+            st.button(
+                "🔄 Reset Brackets to Defaults",
+                key=f"roth_reset_brackets_{filing_status}",
+                on_click=_reset_roth_brackets,
+                args=(filing_status,),
+            )
+
+        bracket_version = st.session_state["roth_brackets_version"][filing_status]
+        editor_key = f"roth_brackets_editor_{filing_status}_{bracket_version}"
+        if editor_key not in st.session_state:
+            st.session_state["roth_brackets_base"][filing_status] = (
+                st.session_state["roth_brackets_latest"][filing_status].copy()
+            )
+        edited_brackets_df = st.data_editor(
+            st.session_state["roth_brackets_base"][filing_status],
+            key=editor_key,
+            num_rows="dynamic",
+            hide_index=True,
+            column_config={
+                BRACKET_COL_RATE: st.column_config.NumberColumn(
+                    BRACKET_COL_RATE,
+                    min_value=0.0,
+                    max_value=100.0,
+                    step=0.5,
+                    format="%.2f%%",
+                    required=True,
+                ),
+                BRACKET_COL_MIN: st.column_config.NumberColumn(
+                    BRACKET_COL_MIN,
+                    min_value=0.0,
+                    step=100.0,
+                    format="$%,.0f",
+                    required=True,
+                ),
+                BRACKET_COL_MAX: st.column_config.NumberColumn(
+                    BRACKET_COL_MAX,
+                    min_value=0.0,
+                    step=100.0,
+                    format="$%,.0f",
+                    required=False,
+                ),
+            },
+        )
+        st.session_state["roth_brackets_latest"][filing_status] = edited_brackets_df.copy()
+
+    result = calculate_roth_conversion_taxes(
+        prior_agi=prior_agi,
+        income_adjustment=income_adjustment,
+        deduction=deduction,
+        conversion_amount=conversion_amount,
+        withholdings=withholdings,
+        estimated_payments=estimated_payments,
+        brackets_df=edited_brackets_df,
+    )
+
+    with results_container:
+        for warn_msg in result["warnings"]:
+            st.warning(f"⚠️ {warn_msg}")
+
+        st.subheader("Projected Federal Tax Summary")
+        p1, p2, p3, p4 = st.columns(4)
+        p1.caption(f"**Projected AGI:** ${result['projected_agi']:,.2f}")
+        p2.caption(f"**{deduction_type}:** ${result['effective_deduction']:,.2f}")
+        p3.caption(f"**Baseline Taxable Income:** ${result['baseline_taxable_income']:,.2f}")
+        p4.caption(f"**Total Taxable (with Roth):** ${result['total_taxable_income']:,.2f}")
+
+        if result["deduction_absorbed_by_conversion"] > 0.0:
+            st.info(
+                f"💡 Your deduction exceeds projected pre-conversion income, so "
+                f"**${result['deduction_absorbed_by_conversion']:,.2f}** of the Roth conversion is absorbed "
+                "tax-free before progressive tax brackets begin."
+            )
+
+        m1, m2, m3, m4 = st.columns(4)
+
+        conv_delta = (
+            f"{result['effective_conversion_rate']:.2f}% effective rate"
+            if result["conversion_amount"] > 0.0
+            else "No conversion entered"
+        )
+        m1.metric(
+            "🔄 Tax Added by Roth Conversion",
+            f"${result['conversion_tax']:,.2f}",
+            delta=conv_delta,
+            delta_color="off",
+        )
+
+        m2.metric(
+            "🏛️ Total Projected Federal Tax",
+            f"${result['total_tax']:,.2f}",
+            delta=f"{result['effective_total_rate']:.2f}% of taxable | Baseline: ${result['baseline_tax']:,.2f}",
+            delta_color="off",
+            help="Total federal tax as a percentage of total projected taxable income (not AGI), alongside baseline federal tax before conversion.",
+        )
+
+        net_due = round(result["net_tax_due"], 2)
+        if net_due == 0.0:
+            net_due = 0.0
+        total_paid = result["total_payments"]
+        if net_due > 0.0:
+            m3.metric(
+                "💳 Net Estimated IRS Payment Due",
+                f"${net_due:,.2f}",
+                delta=f"After ${total_paid:,.2f} withheld/paid",
+                delta_color="off",
+            )
+        elif net_due < 0.0:
+            m3.metric(
+                "💳 Net Estimated IRS Payment Due",
+                "$0.00",
+                delta=f"Overpaid — Refund: ${abs(net_due):,.2f}",
+                delta_color="normal",
+            )
+        else:
+            m3.metric(
+                "💳 Net Estimated IRS Payment Due",
+                "$0.00",
+                delta="Fully covered",
+                delta_color="off",
+            )
+
+        headroom_info = result["headroom_info"]
+        headroom_val = headroom_info["headroom"]
+        cur_rate = headroom_info["current_rate_pct"]
+        next_rate = headroom_info["next_rate_pct"]
+        if headroom_info["in_deduction_zone"]:
+            m4.metric(
+                "📏 Current Bracket Headroom",
+                f"${headroom_val:,.2f}",
+                delta=f"0% deduction → next: {next_rate:g}%",
+                delta_color="off",
+            )
+        elif headroom_info["is_top_bracket"] and cur_rate is not None:
+            m4.metric(
+                "📏 Current Bracket Headroom",
+                "Top Bracket",
+                delta=f"Highest rate ({cur_rate:g}%)" if headroom_val is None else "Exceeds top finite ceiling",
+                delta_color="off",
+            )
+        elif headroom_val is not None and cur_rate is not None:
+            if headroom_info["at_bracket_ceiling"] and next_rate is not None:
+                headroom_delta = f"At {cur_rate:g}% max → next $1 at {next_rate:g}%"
+            elif next_rate is not None:
+                headroom_delta = f"In {cur_rate:g}% → next: {next_rate:g}%"
+            else:
+                headroom_delta = f"Remaining in {cur_rate:g}%"
+            m4.metric(
+                "📏 Current Bracket Headroom",
+                f"${headroom_val:,.2f}",
+                delta=headroom_delta,
+                delta_color="off",
+            )
+        else:
+            m4.metric(
+                "📏 Current Bracket Headroom",
+                "N/A",
+                delta="Check bracket table",
+                delta_color="off",
+            )
+
+        if net_due < 0.0:
+            st.success(
+                f"💰 **Overpayment / Refund Expected:** Your withholdings and estimated payments exceed "
+                f"projected federal tax by **${abs(net_due):,.2f}**."
+            )
+
+        if headroom_info["at_bracket_ceiling"] and headroom_info["next_bracket_room"] is not None:
+            st.caption(
+                f"You are right at the top of the {cur_rate:g}% bracket. "
+                f"There is ${headroom_info['next_bracket_room']:,.2f} of room in the {next_rate:g}% bracket."
+            )
+
+    with breakdown_container:
+        st.subheader("📊 Bracket-by-Bracket Tax Breakdown")
+        bd_df = result["breakdown_df"].copy()
+
+        if bd_df.empty:
+            st.info("Add valid tax brackets below to view the bracket-by-bracket breakdown.")
+        else:
+            dollar_cols = [
+                "Baseline Income ($)",
+                "Roth Conversion ($)",
+                "Total Taxable ($)",
+                "Baseline Tax ($)",
+                "Conversion Tax ($)",
+                "Total Tax ($)",
+            ]
+            bd_df["Remaining Room ($)"] = bd_df["Remaining Room ($)"].apply(
+                lambda x: "Unlimited" if pd.isna(x) else f"${float(x):,.2f}"
+            )
+            total_row = {
+                "Tax Bracket": "Total",
+                "Income Range": "All Brackets",
+                "Baseline Income ($)": float(bd_df["Baseline Income ($)"].sum()),
+                "Roth Conversion ($)": float(bd_df["Roth Conversion ($)"].sum()),
+                "Total Taxable ($)": float(bd_df["Total Taxable ($)"].sum()),
+                "Baseline Tax ($)": float(bd_df["Baseline Tax ($)"].sum()),
+                "Conversion Tax ($)": float(bd_df["Conversion Tax ($)"].sum()),
+                "Total Tax ($)": float(bd_df["Total Tax ($)"].sum()),
+                "Remaining Room ($)": "—",
+            }
+            display_bd_df = pd.concat([bd_df, pd.DataFrame([total_row])], ignore_index=True)
+            format_map = {col: "${:,.2f}" for col in dollar_cols}
+            st.dataframe(display_bd_df.style.format(format_map), hide_index=True)
+
+            if result["total_taxable_income"] > 0.0 or result["deduction_absorbed_by_conversion"] > 0.0:
+                chart_df = result["breakdown_df"]
+                labels = chart_df["Tax Bracket"].tolist()
+                base_vals = chart_df["Baseline Income ($)"].tolist()
+                conv_vals = chart_df["Roth Conversion ($)"].tolist()
+
+                fig, ax = plt.subplots(figsize=(9, 4.5))
+                x_pos = np.arange(len(labels))
+                ax.bar(x_pos, base_vals, label="Baseline Taxable Income", color="steelblue")
+                ax.bar(x_pos, conv_vals, bottom=base_vals, label="Roth Conversion", color="darkorange")
+                ax.set_ylabel("Income ($)")
+                ax.set_title("Taxable Income & Roth Conversion by Federal Bracket")
+                ax.set_xticks(x_pos)
+                ax.set_xticklabels(labels, rotation=15, ha="right")
+                ax.yaxis.set_major_formatter(lambda val, pos: f"${val:,.0f}")
+                ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+                ax.legend()
+                fig.tight_layout()
+                st.pyplot(fig)
+                plt.close(fig)
+
+        st.caption(
+            "Estimates cover federal ordinary income tax only and do not include state income taxes, "
+            "Net Investment Income Tax (NIIT), Medicare IRMAA surcharges, Social Security taxability, "
+            "or Traditional IRA pro-rata basis rules (Form 8606)."
+        )
