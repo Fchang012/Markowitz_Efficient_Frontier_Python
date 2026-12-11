@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import csv
+from datetime import date
+import io
 import math
 from typing import Any
 
@@ -497,6 +500,8 @@ def calculate_roth_conversion_taxes(
         "baseline_tax": baseline_tax,
         "total_tax": total_tax,
         "conversion_tax": conversion_tax,
+        "withholdings": clean_withholdings,
+        "estimated_payments": clean_est_payments,
         "total_payments": total_payments,
         "net_tax_due": net_tax_due,
         "effective_baseline_rate": effective_baseline_rate,
@@ -507,3 +512,142 @@ def calculate_roth_conversion_taxes(
         "brackets": brackets,
         "warnings": warnings,
     }
+
+
+def _format_currency(value: float) -> str:
+    """Format a dollar value with any minus sign placed before the dollar sign."""
+    amount = round(float(value), 2)
+    if amount == 0.0:
+        amount = 0.0
+    if amount < 0.0:
+        return f"-${abs(amount):,.2f}"
+    return f"${amount:,.2f}"
+
+
+def build_roth_summary_csv(
+    filing_status: str,
+    prior_agi: float,
+    income_adjustment: float,
+    deduction_type: str,
+    result: dict[str, Any],
+    as_of_date: str | None = None,
+) -> str:
+    """Serialize all Roth conversion inputs, tax results, brackets, and breakdown into a CSV string."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+
+    report_date = as_of_date or date.today().isoformat()
+    net_due = round(float(result["net_tax_due"]), 2)
+    if net_due == 0.0:
+        net_due = 0.0
+    if net_due > 0.0:
+        payment_status = "Payment Due"
+        due_str = _format_currency(net_due)
+        refund_str = "$0.00"
+    elif net_due < 0.0:
+        payment_status = "Overpaid - Refund Expected"
+        due_str = "$0.00"
+        refund_str = _format_currency(abs(net_due))
+    else:
+        payment_status = "Fully Covered"
+        due_str = "$0.00"
+        refund_str = "$0.00"
+
+    headroom_info = result["headroom_info"]
+    cur_rate = headroom_info["current_rate_pct"]
+    next_rate = headroom_info["next_rate_pct"]
+    headroom_val = headroom_info["headroom"]
+
+    cur_rate_str = "N/A" if cur_rate is None else f"{cur_rate:g}%"
+    next_rate_str = "None" if next_rate is None else f"{next_rate:g}%"
+    if headroom_info["is_top_bracket"] and headroom_val is None:
+        headroom_str = "Top Bracket (Unlimited)"
+    elif headroom_val is None:
+        headroom_str = "N/A"
+    else:
+        headroom_str = _format_currency(headroom_val)
+
+    writer.writerow(["Inputs & Assumptions", ""])
+    writer.writerow(["Field", "Value"])
+    writer.writerows(
+        [
+            ["Report Date", report_date],
+            ["Filing Status", filing_status],
+            ["Prior-Year Adjusted Gross Income (AGI)", _format_currency(prior_agi)],
+            ["Expected Income Adjustment (+/-)", _format_currency(income_adjustment)],
+            ["Projected Pre-Conversion AGI", _format_currency(result["projected_agi"])],
+            ["Deduction Type", deduction_type],
+            ["Deduction Amount", _format_currency(result["effective_deduction"])],
+            ["Baseline Taxable Income", _format_currency(result["baseline_taxable_income"])],
+            ["Planned Roth Conversion", _format_currency(result["conversion_amount"])],
+            ["Total Projected AGI (with Roth)", _format_currency(result["total_agi"])],
+            ["Total Projected Taxable Income (with Roth)", _format_currency(result["total_taxable_income"])],
+            ["Expected Federal Tax Withholdings", _format_currency(result["withholdings"])],
+            ["Quarterly Estimated Tax Payments Made", _format_currency(result["estimated_payments"])],
+            ["Total Withholdings & Estimated Payments", _format_currency(result["total_payments"])],
+        ]
+    )
+
+    writer.writerow([])
+    writer.writerow(["Calculated Tax Summary", ""])
+    writer.writerow(["Metric", "Value"])
+    writer.writerows(
+        [
+            ["Baseline Federal Tax (No Conversion)", _format_currency(result["baseline_tax"])],
+            ["Baseline Effective Tax Rate (% of Taxable)", f"{result['effective_baseline_rate']:.2f}%"],
+            ["Estimated Tax Added by Roth Conversion", _format_currency(result["conversion_tax"])],
+            ["Roth Conversion Effective Tax Rate (%)", f"{result['effective_conversion_rate']:.2f}%"],
+            ["Total Projected Federal Tax", _format_currency(result["total_tax"])],
+            ["Total Effective Tax Rate (% of Taxable)", f"{result['effective_total_rate']:.2f}%"],
+            ["Net Estimated IRS Payment Due", due_str],
+            ["Estimated Overpayment / Refund", refund_str],
+            ["Payment Status", payment_status],
+            ["Deduction Absorbed by Conversion", _format_currency(result["deduction_absorbed_by_conversion"])],
+            ["Remaining Unused Deduction", _format_currency(result["remaining_unused_deduction"])],
+            ["Current Marginal Tax Rate (%)", cur_rate_str],
+            ["Current Bracket Headroom", headroom_str],
+            ["Next Tax Bracket Rate (%)", next_rate_str],
+        ]
+    )
+
+    writer.writerow([])
+    writer.writerow(["Tax Brackets Used", "", ""])
+    writer.writerow([BRACKET_COL_RATE, BRACKET_COL_MIN, BRACKET_COL_MAX])
+    for b in result["brackets"]:
+        max_str = "Unlimited" if math.isinf(b["max_income"]) else f"{b['max_income']:.2f}"
+        writer.writerow([f"{b['rate_pct']:g}", f"{b['min_income']:.2f}", max_str])
+
+    bd_df: pd.DataFrame = result["breakdown_df"]
+    if not bd_df.empty:
+        writer.writerow([])
+        writer.writerow(["Bracket-by-Bracket Tax Breakdown"] + [""] * (len(BREAKDOWN_COLUMNS) - 1))
+        writer.writerow(BREAKDOWN_COLUMNS)
+        dollar_cols = [
+            "Baseline Income ($)",
+            "Roth Conversion ($)",
+            "Total Taxable ($)",
+            "Baseline Tax ($)",
+            "Conversion Tax ($)",
+            "Total Tax ($)",
+        ]
+        for _, row in bd_df.iterrows():
+            rem_val = row["Remaining Room ($)"]
+            rem_str = "Unlimited" if pd.isna(rem_val) else f"{float(rem_val):.2f}"
+            writer.writerow(
+                [row["Tax Bracket"], row["Income Range"]]
+                + [f"{float(row[col]):.2f}" for col in dollar_cols]
+                + [rem_str]
+            )
+        writer.writerow(
+            ["Total", "All Brackets"]
+            + [f"{float(bd_df[col].sum()):.2f}" for col in dollar_cols]
+            + ["—"]
+        )
+
+    if result["warnings"]:
+        writer.writerow([])
+        writer.writerow(["Warnings"])
+        for warn_msg in result["warnings"]:
+            writer.writerow([warn_msg])
+
+    return buf.getvalue()

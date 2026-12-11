@@ -15,6 +15,7 @@ from roth_tax import (
     BRACKET_COL_RATE,
     DEFAULT_TAX_YEAR,
     FILING_STATUSES,
+    build_roth_summary_csv,
     calculate_roth_conversion_taxes,
     compute_baseline_income,
     get_default_brackets_df,
@@ -1464,26 +1465,41 @@ if active_tool == "🔄 Roth IRA Conversion Tax Calculator":
             format_map = {col: "${:,.2f}" for col in dollar_cols}
             st.dataframe(display_bd_df.style.format(format_map), hide_index=True)
 
-            if result["total_taxable_income"] > 0.0 or result["deduction_absorbed_by_conversion"] > 0.0:
-                chart_df = result["breakdown_df"]
-                labels = chart_df["Tax Bracket"].tolist()
-                base_vals = chart_df["Baseline Income ($)"].tolist()
-                conv_vals = chart_df["Roth Conversion ($)"].tolist()
+        roth_csv_export = build_roth_summary_csv(
+            filing_status=filing_status,
+            prior_agi=prior_agi,
+            income_adjustment=income_adjustment,
+            deduction_type=deduction_type,
+            result=result,
+        )
+        st.download_button(
+            label="📥 Download Roth Conversion Estimate (CSV)",
+            data=roth_csv_export,
+            file_name=f"roth_conversion_estimate_{date.today().isoformat()}.csv",
+            mime="text/csv",
+            key="roth_download_csv",
+        )
 
-                fig, ax = plt.subplots(figsize=(9, 4.5))
-                x_pos = np.arange(len(labels))
-                ax.bar(x_pos, base_vals, label="Baseline Taxable Income", color="steelblue")
-                ax.bar(x_pos, conv_vals, bottom=base_vals, label="Roth Conversion", color="darkorange")
-                ax.set_ylabel("Income ($)")
-                ax.set_title("Taxable Income & Roth Conversion by Federal Bracket")
-                ax.set_xticks(x_pos)
-                ax.set_xticklabels(labels, rotation=15, ha="right")
-                ax.yaxis.set_major_formatter(lambda val, pos: f"${val:,.0f}")
-                ax.grid(True, axis="y", linestyle="--", alpha=0.4)
-                ax.legend()
-                fig.tight_layout()
-                st.pyplot(fig)
-                plt.close(fig)
+        if not bd_df.empty and (result["total_taxable_income"] > 0.0 or result["deduction_absorbed_by_conversion"] > 0.0):
+            chart_df = result["breakdown_df"]
+            labels = chart_df["Tax Bracket"].tolist()
+            base_vals = chart_df["Baseline Income ($)"].tolist()
+            conv_vals = chart_df["Roth Conversion ($)"].tolist()
+
+            fig, ax = plt.subplots(figsize=(9, 4.5))
+            x_pos = np.arange(len(labels))
+            ax.bar(x_pos, base_vals, label="Baseline Taxable Income", color="steelblue")
+            ax.bar(x_pos, conv_vals, bottom=base_vals, label="Roth Conversion", color="darkorange")
+            ax.set_ylabel("Income ($)")
+            ax.set_title("Taxable Income & Roth Conversion by Federal Bracket")
+            ax.set_xticks(x_pos)
+            ax.set_xticklabels(labels, rotation=15, ha="right")
+            ax.yaxis.set_major_formatter(lambda val, pos: f"${val:,.0f}")
+            ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+            ax.legend()
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
 
         st.caption(
             "Estimates cover federal ordinary income tax only and do not include state income taxes, "
